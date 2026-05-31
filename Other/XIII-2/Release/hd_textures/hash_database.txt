@@ -129,10 +129,15 @@ d37d5e8daa02a399 map00130/slot_win02
 44c465b34695aa67 map00130/slot_win03
 f485701105b57369 map00130/slot_win04
 1d88463dd87c9b6c map00130/slot_win05
-2ce855305918a391 map00131/hina
-19515ccbef5ccbf4 map00131/loc_eff01
-ec748ec6f5adb734 map00131/sazh_face
-0c0b9dcc61359c35 map00131/sazh_name
+2ce855305918a391 map00130/hina
+19515ccbef5ccbf4 map00130/loc_eff01
+ec748ec6f5adb734 map00130/sazh_face
+0c0b9dcc61359c35 map00130/sazh_name
+
+
+# Lightning DLC
+4c74795c2c3fd401 map00161/light_menu
+93ae93ceb8e3137a map00161/lightning
 
 
 ###

@@ -1,7 +1,7 @@
 
 # FF13-2 shader replacements
 # Format: one hex hash per line; # starts a comment; 0x prefix optional.
-# Each hash must have a corresponding <hash>.bin in this directory.
+# Each hash must have a corresponding <hash>.cso in this directory.
 # Remove or rename this file entirely to disable shader replacement.
 
 # ── Active replacements ────────────────────────────────────────────────
