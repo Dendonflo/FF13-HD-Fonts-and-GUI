@@ -17,3 +17,9 @@ EXPORTS
     VerInstallFileW           = VerStub_VerInstallFileW
     VerLanguageNameA          = VerStub_VerLanguageNameA
     VerLanguageNameW          = VerStub_VerLanguageNameW
+
+    ; Interop with the LR stutter softener (see dllmain.cpp). It discovers
+    ; these by GetProcAddress at runtime and pushes texture pixel data to us
+    ; at upload time; neither mod requires the other to be present.
+    HDTex_InteropVersion
+    HDTex_NotifyTextureData

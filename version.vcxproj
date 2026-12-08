@@ -39,7 +39,7 @@
       <!-- Add SHADOW_ALPHA_FIX to enable the R32F shadow-pass alpha-test fix.
            Fixes transparent shadows on palm trees / chocobo heads.
            Leave absent for release until tested on all maps. -->
-      <PreprocessorDefinitions>WIN32;NOMINMAX;NDEBUG;_WINDOWS;_USRDLL;SPDLOG_WCHAR_TO_UTF8_SUPPORT;SPDLOG_DISABLE_DEFAULT_LOGGER;COSTUME_TRACKING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;NOMINMAX;NDEBUG;_WINDOWS;_USRDLL;SPDLOG_WCHAR_TO_UTF8_SUPPORT;SPDLOG_DISABLE_DEFAULT_LOGGER;HDTEX_ASYNC_HASH;HDTEX_ASSET_SUBDIR=weiss_data;HDTEX_HOT_RELOAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>
         $(ProjectDir)src;
         $(ProjectDir)Deps\spdlog;
@@ -51,7 +51,7 @@
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <GenerateDebugInformation>false</GenerateDebugInformation>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>d3d9.lib;dxguid.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <ModuleDefinitionFile>src\version.def</ModuleDefinitionFile>
     </Link>
@@ -67,6 +67,7 @@
     <ClInclude Include="src\HDTextureReplacer.h" />
     <ClInclude Include="src\IDirect3D9.h" />
     <ClInclude Include="src\IDirect3DDevice9.h" />
+    <ClInclude Include="src\Overlay.h" />
     <ClInclude Include="src\PSLogger.h" />
   </ItemGroup>
   <ItemGroup>

@@ -9,8 +9,18 @@ Release/*.dll
 
 # Internal architecture notes (not for distribution)
 INTERNALS.md
+ASSET_REVERSE_ENGINEERING.md
+
+# Decompiled game script output (derived from copyrighted game files —
+# local research only, never distributed)
+script_research/
+tools/__pycache__/
 
 # Visual Studio
 .vs/
 *.user
 Other/
+
+# Debug builds archive: shipped DLL/PDB pairs + user dumps/logs (private, binary)
+debug_archive/
+Release/*.pdb

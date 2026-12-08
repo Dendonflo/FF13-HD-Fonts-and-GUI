@@ -82,6 +82,10 @@ public:
         return hr;
     }
 
+    // Exposes the real device so IDirect3DSwapChain9Proxy::Present can open
+    // its own BeginScene/EndScene bracket for the overlay draw.
+    IDirect3DDevice9Ex* GetRealDevice() const { return m_pReal; }
+
     ULONG STDMETHODCALLTYPE AddRef() override {
         DEV_TRACE("AddRef");
         // Independent refcount: the game's AddRef on the proxy only
@@ -172,10 +176,11 @@ public:
         return m_pReal->CreateAdditionalSwapChain(pPresentationParameters, pSwapChain);
     }
 
-    HRESULT STDMETHODCALLTYPE GetSwapChain(UINT iSwapChain, IDirect3DSwapChain9** pSwapChain) override {
-        DEV_TRACE("GetSwapChain");
-        return m_pReal->GetSwapChain(iSwapChain, pSwapChain);
-    }
+    // GetSwapChain - HOOKED: wraps the returned swap chain so that games
+    // presenting via IDirect3DSwapChain9::Present (instead of the device's
+    // own Present/PresentEx) still trigger the overlay draw. See
+    // IDirect3DSwapChain9Proxy below.
+    HRESULT STDMETHODCALLTYPE GetSwapChain(UINT iSwapChain, IDirect3DSwapChain9** pSwapChain) override;
 
     UINT STDMETHODCALLTYPE GetNumberOfSwapChains() override {
         DEV_TRACE("GetNumberOfSwapChains");
@@ -184,10 +189,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS* pPresentationParameters) override;
 
-    HRESULT STDMETHODCALLTYPE Present(const RECT* pSourceRect, const RECT* pDestRect, HWND hDestWindowOverride, const RGNDATA* pDirtyRegion) override {
-        DEV_TRACE("Present");
-        return m_pReal->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
-    }
+    HRESULT STDMETHODCALLTYPE Present(const RECT* pSourceRect, const RECT* pDestRect, HWND hDestWindowOverride, const RGNDATA* pDirtyRegion) override;
 
     HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT iSwapChain, UINT iBackBuffer, D3DBACKBUFFER_TYPE Type, IDirect3DSurface9** ppBackBuffer) override {
         DEV_TRACE("GetBackBuffer");
@@ -688,9 +690,7 @@ public:
     HRESULT STDMETHODCALLTYPE ComposeRects(IDirect3DSurface9* pSrc, IDirect3DSurface9* pDst, IDirect3DVertexBuffer9* pSrcRectDescs, UINT NumRects, IDirect3DVertexBuffer9* pDstRectDescs, D3DCOMPOSERECTSOP Operation, int Xoffset, int Yoffset) override {
         DEV_TRACE("ComposeRects"); return m_pReal->ComposeRects(pSrc, pDst, pSrcRectDescs, NumRects, pDstRectDescs, Operation, Xoffset, Yoffset);
     }
-    HRESULT STDMETHODCALLTYPE PresentEx(const RECT* pSourceRect, const RECT* pDestRect, HWND hDestWindowOverride, const RGNDATA* pDirtyRegion, DWORD dwFlags) override {
-        DEV_TRACE("PresentEx"); return m_pReal->PresentEx(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
-    }
+    HRESULT STDMETHODCALLTYPE PresentEx(const RECT* pSourceRect, const RECT* pDestRect, HWND hDestWindowOverride, const RGNDATA* pDirtyRegion, DWORD dwFlags) override;
     HRESULT STDMETHODCALLTYPE GetGPUThreadPriority(INT* pPriority) override {
         DEV_TRACE("GetGPUThreadPriority"); return m_pReal->GetGPUThreadPriority(pPriority);
     }
@@ -758,4 +758,89 @@ private:
     uint32_t  m_drawCounter  = 0;
 #endif
 
+};
+
+// ---------------------------------------------------------------------------
+// IDirect3DSwapChain9 proxy.
+//
+// Some games call IDirect3DSwapChain9::Present instead of (or in addition to)
+// IDirect3DDevice9::Present/PresentEx — FF13 does this. Since
+// IDirect3DDevice9Proxy::GetSwapChain used to hand back the real, unwrapped
+// swap chain, anything presenting through it bypassed our device proxy's
+// Present hook entirely (confirmed via HDTextures.log: DrawOverlay never
+// fired despite SetTexture/CreateTexture routing through the device proxy
+// correctly). This proxy exists solely to catch that Present call; every
+// other method is a plain forward.
+// ---------------------------------------------------------------------------
+class IDirect3DSwapChain9Proxy : public IDirect3DSwapChain9 {
+public:
+    IDirect3DSwapChain9Proxy(IDirect3DSwapChain9* pReal, IDirect3DDevice9Proxy* pDeviceProxy)
+        : m_pReal(pReal), m_pDeviceProxy(pDeviceProxy), m_refCount(1)
+    {
+        m_pDeviceProxy->AddRef();
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObj) override {
+        if (!ppvObj) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDirect3DSwapChain9) {
+            *ppvObj = this;
+            AddRef();
+            return S_OK;
+        }
+        return m_pReal->QueryInterface(riid, ppvObj);
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return InterlockedIncrement(&m_refCount);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG ref = InterlockedDecrement(&m_refCount);
+        if (ref == 0) {
+            if (m_pReal) { m_pReal->Release(); m_pReal = nullptr; }
+            if (m_pDeviceProxy) { m_pDeviceProxy->Release(); m_pDeviceProxy = nullptr; }
+        }
+        return ref;
+    }
+
+    // Present - HOOKED: draws the overlay before forwarding, same as
+    // IDirect3DDevice9Proxy::Present/PresentEx.
+    HRESULT STDMETHODCALLTYPE Present(const RECT* pSourceRect, const RECT* pDestRect,
+                                      HWND hDestWindowOverride, const RGNDATA* pDirtyRegion,
+                                      DWORD dwFlags) override;
+
+    HRESULT STDMETHODCALLTYPE GetFrontBufferData(IDirect3DSurface9* pDestSurface) override {
+        return m_pReal->GetFrontBufferData(pDestSurface);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT iBackBuffer, D3DBACKBUFFER_TYPE Type, IDirect3DSurface9** ppBackBuffer) override {
+        return m_pReal->GetBackBuffer(iBackBuffer, Type, ppBackBuffer);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetRasterStatus(D3DRASTER_STATUS* pRasterStatus) override {
+        return m_pReal->GetRasterStatus(pRasterStatus);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDisplayMode(D3DDISPLAYMODE* pMode) override {
+        return m_pReal->GetDisplayMode(pMode);
+    }
+
+    // Returns our device proxy (AddRef'd), not the real device — so that any
+    // rendering calls the game issues through it keep going through HD
+    // texture replacement instead of bypassing it.
+    HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9** ppDevice) override {
+        if (!ppDevice) return E_POINTER;
+        *ppDevice = m_pDeviceProxy;
+        m_pDeviceProxy->AddRef();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPresentParameters(D3DPRESENT_PARAMETERS* pPresentationParameters) override {
+        return m_pReal->GetPresentParameters(pPresentationParameters);
+    }
+
+private:
+    IDirect3DSwapChain9*   m_pReal;
+    IDirect3DDevice9Proxy* m_pDeviceProxy;
+    volatile LONG          m_refCount;
 };

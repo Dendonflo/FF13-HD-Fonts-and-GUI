@@ -65,6 +65,13 @@ public:
     // Called on device Reset — releases all GPU-side HD textures.
     void ReleaseTextures();
 
+    // Called on Shift+PgUp toggle-off. Releases GPU-side HD textures like
+    // ReleaseTextures, but keeps per-pointer identification (knownHashes_,
+    // checkedTextures) — a toggle changes nothing about the live originals,
+    // and re-hashing them is impossible under the stutter softener's staged
+    // uploads. Re-enable restores every texture by hash lookup alone.
+    void Suppress();
+
     // Called from CreateTexture hook — evicts stale cache entries for reused pointers.
     void InvalidateTexture(IDirect3DBaseTexture9* pTexture);
 
@@ -72,6 +79,22 @@ public:
     // game texture's refcount reaches zero. Releases the HD counterpart when
     // no other original still references it (nameRefs hits 0).
     void OnOriginalReleased(IDirect3DBaseTexture9* pTexture);
+
+    // Interop entry (exported from dllmain as HDTex_NotifyTextureData): another
+    // mod that intercepts the game's texture uploads (the LR stutter softener's
+    // staging redirect) pushes the CPU-side pixels of `tex`'s level 0 here at
+    // upload time. Needed because staged uploads go staging->GPU copy, so the
+    // original texture's own lockable memory never contains the image and our
+    // LockRect hashing reads garbage. The pushed bits are hashed instead —
+    // which also removes our GPU-sync LockRect stall entirely when the other
+    // mod is present. First pushed content wins per texture pointer, matching
+    // the LockRect path's hash-once semantics; a push overrides a prior
+    // lock-based miss (bind-before-write races poison checkedTextures with a
+    // garbage hash, and the push is the authoritative content).
+    // `bits`/`pitch` describe a w x h image in `fmt`; the buffer is copied
+    // before returning. Must be called under g_hdTexCS.
+    void NotifyTextureData(IDirect3DTexture9* tex, const void* bits, UINT pitch,
+                           UINT w, UINT h, D3DFORMAT fmt);
 
     // Hot-swap pixel data for one named texture without a full reload.
     // Used by the costume tracking system to swap face artwork at runtime.
@@ -121,6 +144,22 @@ private:
     // pointers already checked with no match (avoid rehashing every bind)
     std::unordered_set<IDirect3DBaseTexture9*> checkedTextures;
 
+    // True once NotifyTextureData has accepted its first push — logged once so
+    // a log reader can tell the interop is live.
+    bool interopSeen_ = false;
+
+    // Last content hash computed for each live original, from either source
+    // (LockRect pass or interop push; a push overwrites, it is authoritative).
+    // This is what makes the Shift+PgUp toggle and plain-Reset recovery
+    // independent of re-hashing: the pointer's content cannot have changed
+    // while we weren't looking (a rewrite would come through LockRect/push and
+    // update this map), so Suppress()/ReleaseTextures() keep these entries and
+    // re-identification is a lookup, not a lock. Under the stutter softener a
+    // re-lock would read garbage — before this map existed, toggling the mod
+    // back on could permanently lose textures that the game never rewrites.
+    // Erased per-pointer by OnOriginalReleased/InvalidateTexture only.
+    std::unordered_map<IDirect3DBaseTexture9*, uint64_t> knownHashes_;
+
     // live original-pointer count per HD texture name.
     // HD texture is kept resident while > 0; released when it hits 0.
     std::unordered_map<std::string, int> nameRefs;
@@ -150,10 +189,24 @@ private:
     // Lock order: g_hdTexCS (render thread) -> hashMtx_. The worker takes only
     // hashMtx_, never g_hdTexCS, so the order is never reversed.
     // -----------------------------------------------------------------------
-    struct HashJob { IDirect3DBaseTexture9* pTex; };   // pTex AddRef'd by QueueHashJob
+    // pTex AddRef'd by QueueHashJob / NotifyTextureData. fromNotify jobs carry
+    // their own pixel copy (tightly packed, rowPitch * rowCount bytes) and are
+    // hashed without ever touching the original texture. haveHash jobs carry a
+    // previously computed hash (knownHashes_) and skip both lock and hashing —
+    // the worker goes straight to DB lookup + disk read.
+    struct HashJob {
+        IDirect3DBaseTexture9* pTex;
+        bool                   fromNotify = false;
+        bool                   haveHash = false;
+        uint64_t               hash = 0;  // only for haveHash
+        UINT                   w = 0, h = 0;
+        D3DFORMAT              fmt = D3DFMT_UNKNOWN;
+        std::vector<uint8_t>   bits;     // only for fromNotify
+    };
     struct HashResult {
         IDirect3DBaseTexture9* pTex;     // still AddRef'd; ConsumeHashResults releases
         bool                   match;
+        bool                   fromNotify = false;
         std::string            texName;  // valid iff match
         UINT                   hdW, hdH; // HD dimensions (from DDS), iff match
         D3DFORMAT              hdFmt;
@@ -167,6 +220,15 @@ private:
     std::deque<HashResult>                           hashResults_;
     // Originals currently in the hash pipeline (AddRef'd). Touched only under g_hdTexCS.
     std::unordered_set<IDirect3DBaseTexture9*>       pendingHash_;
+    // Notify-path bookkeeping (interop with the stutter softener), under g_hdTexCS.
+    // pendingNotify_: notify jobs in flight (AddRef'd, same rules as pendingHash_).
+    // notifiedMiss_: textures whose PUSHED content missed the hash DB. Unlike a
+    // checkedTextures entry (which a later push may override — it can stem from
+    // hashing a garbage lock), these are authoritative, so later pushes for the
+    // same pointer return without copying — that guard is what keeps per-frame
+    // dynamic textures from costing a memcpy on every rewrite.
+    std::unordered_set<IDirect3DBaseTexture9*>       pendingNotify_;
+    std::unordered_set<IDirect3DBaseTexture9*>       notifiedMiss_;
     HANDLE                                           hashThread_     = nullptr;
     HANDLE                                           hashSemaphore_  = nullptr;
     std::atomic<bool>                                hashStop_       { false };
@@ -236,11 +298,22 @@ inline UINT HDTextureReplacer::GetBytesPerBlock(D3DFORMAT format)
 inline UINT HDTextureReplacer::GetBytesPerPixel(D3DFORMAT format)
 {
     switch (format) {
+        case D3DFMT_R8G8B8: return 3;
         case D3DFMT_A8R8G8B8: case D3DFMT_X8R8G8B8: return 4;
+        case D3DFMT_A8B8G8R8: case D3DFMT_X8B8G8R8: return 4;
+        case D3DFMT_A2R10G10B10: case D3DFMT_A2B10G10R10: return 4;
+        case D3DFMT_G16R16: return 4;
         case D3DFMT_R5G6B5: case D3DFMT_A1R5G5B5: case D3DFMT_X1R5G5B5: return 2;
         case D3DFMT_A4R4G4B4: case D3DFMT_X4R4G4B4: return 2;
         case D3DFMT_A8: case D3DFMT_L8: return 1;
         case D3DFMT_A8L8: return 2;
+        case D3DFMT_R32F: return 4;
+        case D3DFMT_G32R32F: return 8;
+        case D3DFMT_A32B32G32R32F: return 16;
+        case D3DFMT_R16F: return 2;
+        case D3DFMT_G16R16F: return 4;
+        case D3DFMT_A16B16G16R16F: return 8;
+        case D3DFMT_A16B16G16R16: return 8;
         default: return 0;
     }
 }
@@ -408,7 +481,14 @@ inline void HDTextureReplacer::HotReload()
         hashResults_.clear();
     }
     pendingHash_.clear();
+    pendingNotify_.clear();
+    // notifiedMiss_ IS cleared: the rescanned DB may contain hashes that missed
+    // before, and knownHashes_ still holds each pointer's hash, so re-matching
+    // is a lookup on the next bind — no rewrite needed.
+    notifiedMiss_.clear();
 #endif
+    // knownHashes_ deliberately NOT cleared: content hashes stay valid across a
+    // DB reload, and under staged uploads they could not be recomputed anyway.
 
     for (auto& [name, tex] : nameToHDTex)
         if (tex) tex->Release();
@@ -450,8 +530,12 @@ inline IDirect3DBaseTexture9* HDTextureReplacer::OnSetTexture(
     if (mapIt != textureMap.end())
         return mapIt->second;
 
-    // Already checked with no match, or already queued for hashing.
-    if (checkedTextures.count(pTexture) || pendingHash_.count(pTexture))
+    // Already checked with no match, or already in the pipeline. The
+    // pendingNotify_ check matters under the interop: a pushed job is already
+    // carrying this texture's real content, and queuing a LockRect job here
+    // would just hash garbage for the stale path to discard.
+    if (checkedTextures.count(pTexture) || pendingHash_.count(pTexture) ||
+        pendingNotify_.count(pTexture))
         return pTexture;
 
     // First time we see this pointer: queue it for the worker and return the
@@ -470,32 +554,59 @@ inline IDirect3DBaseTexture9* HDTextureReplacer::OnSetTexture(
     if (checkedTextures.count(pTexture))
         return pTexture;
 
-    checkedTextures.insert(pTexture);
-
+    // checkedTextures holds MISSES only (same contract as the async path):
+    // Suppress() keeps it across a toggle-off, so recording matched textures
+    // here would make them hit the early-out above on toggle-on and stay
+    // low-res. Every return-the-original path below records the miss itself.
+    uint64_t h;
+    D3DSURFACE_DESC desc = {};
+    auto nIt = knownHashes_.find(pTexture);
+    if (nIt != knownHashes_.end())
+    {
+        // Hash already known — from an interop push (the original's lockable
+        // memory may hold garbage under staged uploads, so LockRect must not
+        // be trusted) or from a pre-toggle/pre-reset LockRect pass. Either
+        // way, no lock needed.
+        h = nIt->second;
+        if (pTexture->GetType() == D3DRTYPE_TEXTURE)
+            static_cast<IDirect3DTexture9*>(pTexture)->GetLevelDesc(0, &desc);
+    }
+    else
+    {
     if (pTexture->GetType() != D3DRTYPE_TEXTURE)
+    {
+        checkedTextures.insert(pTexture);
         return pTexture;
+    }
 
     IDirect3DTexture9* tex = static_cast<IDirect3DTexture9*>(pTexture);
 
-    D3DSURFACE_DESC desc;
     if (FAILED(tex->GetLevelDesc(0, &desc)))
+    {
+        checkedTextures.insert(pTexture);
         return pTexture;
+    }
 
     UINT rowPitch = ComputeRowPitch(desc.Format, desc.Width);
     UINT rowCount = ComputeRowCount(desc.Format, desc.Height);
     if (rowPitch == 0 || rowCount == 0)
+    {
+        spdlog::debug("HDTextures: unsupported format {} {}x{} pool={} usage=0x{:X} — skipped",
+                     (int)desc.Format, desc.Width, desc.Height, (int)desc.Pool, desc.Usage);
+        checkedTextures.insert(pTexture);
         return pTexture;
+    }
 
     D3DLOCKED_RECT locked;
     if (FAILED(tex->LockRect(0, &locked, nullptr, D3DLOCK_READONLY)))
     {
-        spdlog::info("HDTextures: LockRect failed {}x{} fmt={} pool={} usage=0x{:X} — texture not hashable",
+        spdlog::debug("HDTextures: LockRect failed {}x{} fmt={} pool={} usage=0x{:X} — texture not hashable",
                      desc.Width, desc.Height, (int)desc.Format, (int)desc.Pool, desc.Usage);
-        checkedTextures.insert(pTexture); // don't retry every frame
+        checkedTextures.insert(pTexture);
         return pTexture;
     }
 
-    uint64_t h = 14695981039346656037ULL;
+    h = 14695981039346656037ULL;
     const uint8_t* bits = static_cast<const uint8_t*>(locked.pBits);
     for (UINT row = 0; row < rowCount; row++)
         h = FNV1a64(bits + row * locked.Pitch, rowPitch, h);
@@ -506,11 +617,14 @@ inline IDirect3DBaseTexture9* HDTextureReplacer::OnSetTexture(
 #endif
 
     tex->UnlockRect(0);
+    knownHashes_[pTexture] = h;
+    }
 
     auto dbIt = hashDB.find(h);
     if (dbIt == hashDB.end())
     {
         spdlog::debug("HDTextures: miss {:016x} {}x{} fmt={}", h, desc.Width, desc.Height, (int)desc.Format);
+        checkedTextures.insert(pTexture);
         return pTexture;
     }
 
@@ -530,14 +644,17 @@ inline IDirect3DBaseTexture9* HDTextureReplacer::OnSetTexture(
 
     IDirect3DTexture9* hdTex = CreateHDTexture(pDevice, texName);
     if (!hdTex)
+    {
+        checkedTextures.insert(pTexture);   // don't retry a failing load every bind
         return pTexture;
+    }
 
     nameToHDTex[texName] = hdTex;
     textureMap[pTexture]  = hdTex;
     pointerKey[pTexture]  = texName;
     nameRefs[texName]     = 1;
 
-    spdlog::info("HDTextures: loaded '{}' {:016x} {}x{}",
+    spdlog::debug("HDTextures: loaded '{}' {:016x} {}x{}",
                  texName, h, desc.Width, desc.Height);
 
     return hdTex;
@@ -564,7 +681,12 @@ inline void HDTextureReplacer::ReleaseTextures()
         hashResults_.clear();
     }
     pendingHash_.clear();
+    pendingNotify_.clear();
+    notifiedMiss_.clear();
 #endif
+    // knownHashes_ survives: pointers that the reset actually destroys get
+    // erased one by one through the Release hook (OnOriginalReleased), and
+    // whatever outlives the reset keeps its identification for free.
 
     for (auto& [name, tex] : nameToHDTex)
         if (tex) tex->Release();
@@ -575,6 +697,105 @@ inline void HDTextureReplacer::ReleaseTextures()
     pointerKey.clear();
     nameRefs.clear();
     pendingSwaps.clear();
+}
+
+
+// -----------------------------------------------------------------------
+// Suppress — Shift+PgUp toggle-off. Same GPU teardown as ReleaseTextures,
+// but the live originals and their content are untouched by a toggle, so
+// checkedTextures (authoritative misses) and notifiedMiss_ stay too — on
+// re-enable, every texture re-identifies via knownHashes_ with no LockRect
+// and no dependency on the game rewriting anything. Before this existed the
+// toggle used ReleaseTextures() directly, and with the stutter softener
+// active (originals unreadable) a re-enabled texture the game never rewrote
+// stayed low-res permanently.
+// -----------------------------------------------------------------------
+inline void HDTextureReplacer::Suppress()
+{
+#ifdef HDTEX_ASYNC_HASH
+    {
+        std::lock_guard<std::mutex> lk(hashMtx_);
+        for (auto& j : hashJobs_)    if (j.pTex) j.pTex->Release();
+        for (auto& r : hashResults_) if (r.pTex) r.pTex->Release();
+        hashJobs_.clear();
+        hashResults_.clear();
+    }
+    pendingHash_.clear();
+    pendingNotify_.clear();
+#endif
+
+    for (auto& [name, tex] : nameToHDTex)
+        if (tex) tex->Release();
+    nameToHDTex.clear();
+
+    textureMap.clear();
+    pointerKey.clear();
+    nameRefs.clear();
+    pendingSwaps.clear();
+}
+
+
+// -----------------------------------------------------------------------
+// NotifyTextureData — interop push from the stutter softener (see the header
+// comment on the declaration). Under g_hdTexCS.
+// -----------------------------------------------------------------------
+inline void HDTextureReplacer::NotifyTextureData(IDirect3DTexture9* tex,
+                                                 const void* bits, UINT pitch,
+                                                 UINT w, UINT h, D3DFORMAT fmt)
+{
+    if (!tex || !bits || hashDB.empty()) return;
+    if (textureMap.count(reinterpret_cast<IDirect3DBaseTexture9*>(tex))) return;
+
+    IDirect3DBaseTexture9* base = tex;
+
+    UINT rowPitch = ComputeRowPitch(fmt, w);
+    UINT rowCount = ComputeRowCount(fmt, h);
+    if (!rowPitch || !rowCount || pitch < rowPitch) return;
+
+    if (!interopSeen_) {
+        interopSeen_ = true;
+        spdlog::info("HDTextures: interop active — texture data is being pushed "
+                     "by the stutter softener (LockRect hashing bypassed for pushed textures)");
+    }
+
+#ifdef HDTEX_ASYNC_HASH
+    if (notifiedMiss_.count(base) || pendingNotify_.count(base)) return;
+    if (!hashSemaphore_) return;
+
+    HashJob job;
+    job.pTex = base;
+    job.fromNotify = true;
+    job.w = w; job.h = h; job.fmt = fmt;
+    job.bits.resize(size_t(rowPitch) * rowCount);
+    const uint8_t* src = static_cast<const uint8_t*>(bits);
+    for (UINT row = 0; row < rowCount; row++)
+        memcpy(job.bits.data() + size_t(row) * rowPitch, src + size_t(row) * pitch, rowPitch);
+
+    pendingNotify_.insert(base);
+    base->AddRef();
+    {
+        std::lock_guard<std::mutex> lk(hashMtx_);
+        hashJobs_.push_back(std::move(job));
+    }
+    ReleaseSemaphore(hashSemaphore_, 1, nullptr);
+#else
+    // Sync build: hash right here — the pushed bits are plain CPU memory, so
+    // this is a pure FNV pass with no GPU sync. The disk load still happens on
+    // the next bind (OnSetTexture), same as the normal sync path.
+    if (knownHashes_.count(base)) return;   // first pushed content wins
+
+    uint64_t hsh = 14695981039346656037ULL;
+    const uint8_t* src = static_cast<const uint8_t*>(bits);
+    for (UINT row = 0; row < rowCount; row++)
+        hsh = FNV1a64(src + size_t(row) * pitch, rowPitch, hsh);
+#ifdef HDTEX_DUMP_TEXTURES
+    DumpTextureDDS(hsh, fmt, w, h, bits, (INT)pitch, rowPitch, rowCount);
+#endif
+    knownHashes_[base] = hsh;
+    // A pre-push bind may have hashed garbage into checkedTextures — heal it so
+    // the next bind consults knownHashes_.
+    checkedTextures.erase(base);
+#endif
 }
 
 
@@ -596,6 +817,14 @@ inline void HDTextureReplacer::OnOriginalReleased(IDirect3DBaseTexture9* pTextur
 {
     textureMap.erase(pTexture);
     checkedTextures.erase(pTexture);
+    knownHashes_.erase(pTexture);
+#ifdef HDTEX_ASYNC_HASH
+    // In-flight pendingHash_/pendingNotify_ entries are NOT erased here: their
+    // AddRef means a live pipeline job can outlast the game's own release, and
+    // the stale-detection in ConsumeHashResults needs the entry to hand back
+    // that job's reference correctly.
+    notifiedMiss_.erase(pTexture);
+#endif
 
     auto it = pointerKey.find(pTexture);
     if (it == pointerKey.end())
@@ -664,10 +893,22 @@ inline void HDTextureReplacer::QueueHashJob(IDirect3DBaseTexture9* pTex)
     if (!hashSemaphore_) return;
     if (!pendingHash_.insert(pTex).second) return;   // already queued
 
+    HashJob job;
+    job.pTex = pTex;
+    // Hash already known from a previous pass or an interop push (survives the
+    // Shift+PgUp toggle and device resets): skip lock+hash entirely. Under the
+    // stutter softener the original is unreadable, so without this a re-check
+    // of an unrewritten texture could never succeed again.
+    auto kh = knownHashes_.find(pTex);
+    if (kh != knownHashes_.end()) {
+        job.haveHash = true;
+        job.hash = kh->second;
+    }
+
     pTex->AddRef();
     {
         std::lock_guard<std::mutex> lk(hashMtx_);
-        hashJobs_.push_back({ pTex });
+        hashJobs_.push_back(std::move(job));
     }
     ReleaseSemaphore(hashSemaphore_, 1, nullptr);
 }
@@ -689,13 +930,14 @@ inline DWORD WINAPI HDTextureReplacer::HashThreadProc(LPVOID pThis)
         {
             std::lock_guard<std::mutex> lk(self->hashMtx_);
             if (self->hashJobs_.empty()) continue;
-            job = self->hashJobs_.front();
+            job = std::move(self->hashJobs_.front());
             self->hashJobs_.pop_front();
         }
 
         HashResult res;
         res.pTex  = job.pTex;
         res.match = false;
+        res.fromNotify = job.fromNotify;
         res.hash  = 0;
         res.hdW = res.hdH = res.srcW = res.srcH = 0;
         res.hdFmt = D3DFMT_UNKNOWN;
@@ -705,6 +947,43 @@ inline DWORD WINAPI HDTextureReplacer::HashThreadProc(LPVOID pThis)
             self->hashResults_.push_back(std::move(res));
         };
 
+        uint64_t h = 14695981039346656037ULL;
+        if (job.haveHash)
+        {
+            // Re-identification (post-toggle / post-reset): the hash is
+            // already known, so no lock, no hashing, no dump — just look it
+            // up and read the DDS below. Dimensions are only for logging;
+            // GetLevelDesc is metadata-only and never syncs with the GPU.
+            h = job.hash;
+            res.hash = h;
+            if (job.pTex->GetType() == D3DRTYPE_TEXTURE) {
+                D3DSURFACE_DESC d;
+                if (SUCCEEDED(static_cast<IDirect3DTexture9*>(job.pTex)->GetLevelDesc(0, &d))) {
+                    res.srcW = d.Width; res.srcH = d.Height;
+                }
+            }
+        }
+        else if (job.fromNotify)
+        {
+            // Interop job: hash the pushed copy. The original is deliberately
+            // never locked — its CPU-side memory may not contain the image
+            // (staged uploads write it GPU-side only).
+            UINT rowPitch = ComputeRowPitch(job.fmt, job.w);
+            UINT rowCount = ComputeRowCount(job.fmt, job.h);
+            res.srcW = job.w; res.srcH = job.h;
+            if (!rowPitch || !rowCount ||
+                job.bits.size() < size_t(rowPitch) * rowCount) { pushResult(); continue; }
+
+            for (UINT row = 0; row < rowCount; row++)
+                h = FNV1a64(job.bits.data() + size_t(row) * rowPitch, rowPitch, h);
+#ifdef HDTEX_DUMP_TEXTURES
+            DumpTextureDDS(h, job.fmt, job.w, job.h,
+                           job.bits.data(), (INT)rowPitch, rowPitch, rowCount);
+#endif
+            res.hash = h;
+        }
+        else
+        {
         if (job.pTex->GetType() != D3DRTYPE_TEXTURE) { pushResult(); continue; }
         IDirect3DTexture9* tex = static_cast<IDirect3DTexture9*>(job.pTex);
 
@@ -720,18 +999,22 @@ inline DWORD WINAPI HDTextureReplacer::HashThreadProc(LPVOID pThis)
         if (FAILED(tex->LockRect(0, &locked, nullptr, D3DLOCK_READONLY)))
         {
             // Non-lockable (DEFAULT pool, not DYNAMIC) — treat as permanent miss.
-            spdlog::info("HDTextures: [async] LockRect failed {}x{} fmt={} pool={} usage=0x{:X} — not hashable",
+            spdlog::debug("HDTextures: [async] LockRect failed {}x{} fmt={} pool={} usage=0x{:X} — not hashable",
                          desc.Width, desc.Height, (int)desc.Format, (int)desc.Pool, desc.Usage);
             pushResult();
             continue;
         }
 
-        uint64_t h = 14695981039346656037ULL;
         const uint8_t* bits = static_cast<const uint8_t*>(locked.pBits);
         for (UINT row = 0; row < rowCount; row++)
             h = FNV1a64(bits + row * locked.Pitch, rowPitch, h);
+#ifdef HDTEX_DUMP_TEXTURES
+        DumpTextureDDS(h, desc.Format, desc.Width, desc.Height,
+                       locked.pBits, locked.Pitch, rowPitch, rowCount);
+#endif
         tex->UnlockRect(0);
         res.hash = h;
+        }
 
         // hashDB is built in Init() and never mutated during normal operation.
         auto dbIt = self->hashDB.find(h);
@@ -782,6 +1065,41 @@ inline void HDTextureReplacer::ConsumeHashResults(
 
     for (auto& r : batch)
     {
+        // Remember every real content hash (0 = the job bailed before hashing).
+        // This is what Suppress()/Reset recovery re-identifies from, and a
+        // notify-result deliberately overwrites a lock-based value — pushed
+        // content is authoritative, a lock under staged uploads reads garbage.
+        if (r.hash != 0 && (r.fromNotify || !knownHashes_.count(r.pTex)))
+            knownHashes_[r.pTex] = r.hash;
+
+        if (r.fromNotify)
+        {
+            // Stale (pipeline drained by a device reset since this was pushed).
+            if (!pendingNotify_.erase(r.pTex)) { r.pTex->Release(); continue; }
+
+            // The pushed content is authoritative. If a LockRect-based job for
+            // the same texture is still in flight (bind happened before the
+            // game's first write), retire it: erasing its pendingHash_ entry
+            // makes its eventual result take the stale path, which releases
+            // that job's own AddRef. A lock-based miss already recorded came
+            // from hashing garbage — heal it.
+            pendingHash_.erase(r.pTex);
+            checkedTextures.erase(r.pTex);
+
+            if (!r.match)
+            {
+                notifiedMiss_.insert(r.pTex);
+                checkedTextures.insert(r.pTex);
+                r.pTex->Release();
+                continue;
+            }
+            // A lock-based job that matched while this push was in flight has
+            // already mapped the pointer — don't bump nameRefs a second time.
+            if (textureMap.count(r.pTex)) { r.pTex->Release(); continue; }
+            // fall through to the shared match path below
+        }
+        else
+        {
         // Stale (pipeline drained by a device reset since this job was queued).
         if (!pendingHash_.erase(r.pTex)) { r.pTex->Release(); continue; }
 
@@ -790,6 +1108,7 @@ inline void HDTextureReplacer::ConsumeHashResults(
             checkedTextures.insert(r.pTex);
             r.pTex->Release();
             continue;
+        }
         }
 
         // Already resident (same logical texture reloaded at a new address).
@@ -819,7 +1138,7 @@ inline void HDTextureReplacer::ConsumeHashResults(
         nameRefs[r.texName]    = 1;
         pushToStages(r.pTex, hdTex);
 
-        spdlog::info("HDTextures: [async] loaded '{}' {:016x} {}x{} -> {}x{}",
+        spdlog::debug("HDTextures: [async] loaded '{}' {:016x} {}x{} -> {}x{}",
                      r.texName, r.hash, r.srcW, r.srcH, r.hdW, r.hdH);
 
         // Release our pipeline AddRef. If the game already let go of r.pTex
@@ -970,7 +1289,7 @@ inline void HDTextureReplacer::SwapCostumeTexture(const std::string& texName,
     ps.fmt    = format;
     ps.pixels = std::move(pixels);
 
-    spdlog::info("CostumeTracker: '{}' queued for swap ({}x{}) — uploads on next bind",
+    spdlog::debug("CostumeTracker: '{}' queued for swap ({}x{}) — uploads on next bind",
                  texName, hdW, hdH);
 }
 
@@ -1084,67 +1403,54 @@ inline void HDTextureReplacer::DumpTextureDDS(uint64_t hash, D3DFORMAT fmt,
     *reinterpret_cast<uint32_t*>(hdr + 76) = 32;  // ddspf.dwSize
     *reinterpret_cast<uint32_t*>(hdr + 108) = 0x1000; // DDSCAPS_TEXTURE
 
-    uint32_t flags = 0x1007; // DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT
+    bool isBlock = (fmt == D3DFMT_DXT1 || fmt == D3DFMT_DXT2 ||
+                    fmt == D3DFMT_DXT3 || fmt == D3DFMT_DXT4 || fmt == D3DFMT_DXT5);
 
-    switch (fmt)
+    if (isBlock)
     {
-        case D3DFMT_DXT1:
-            flags |= 0x80000; // DDSD_LINEARSIZE
-            *reinterpret_cast<uint32_t*>(hdr + 20) = ((w+3)/4) * ((h+3)/4) * 8;
-            *reinterpret_cast<uint32_t*>(hdr + 80) = 0x4;        // DDPF_FOURCC
-            *reinterpret_cast<uint32_t*>(hdr + 84) = 0x31545844; // "DXT1"
-            break;
-        case D3DFMT_DXT3:
-            flags |= 0x80000;
-            *reinterpret_cast<uint32_t*>(hdr + 20) = ((w+3)/4) * ((h+3)/4) * 16;
-            *reinterpret_cast<uint32_t*>(hdr + 80) = 0x4;
-            *reinterpret_cast<uint32_t*>(hdr + 84) = 0x33545844; // "DXT3"
-            break;
-        case D3DFMT_DXT5:
-            flags |= 0x80000;
-            *reinterpret_cast<uint32_t*>(hdr + 20) = ((w+3)/4) * ((h+3)/4) * 16;
-            *reinterpret_cast<uint32_t*>(hdr + 80) = 0x4;
-            *reinterpret_cast<uint32_t*>(hdr + 84) = 0x35545844; // "DXT5"
-            break;
-        case D3DFMT_A8R8G8B8:
-            flags |= 0x8; // DDSD_PITCH
-            *reinterpret_cast<uint32_t*>(hdr + 20) = w * 4;
-            *reinterpret_cast<uint32_t*>(hdr + 80) = 0x41;       // DDPF_RGB | DDPF_ALPHAPIXELS
-            *reinterpret_cast<uint32_t*>(hdr + 88) = 32;
-            *reinterpret_cast<uint32_t*>(hdr + 92) = 0x00FF0000;
-            *reinterpret_cast<uint32_t*>(hdr + 96) = 0x0000FF00;
-            *reinterpret_cast<uint32_t*>(hdr + 100) = 0x000000FF;
-            *reinterpret_cast<uint32_t*>(hdr + 104) = 0xFF000000;
-            break;
-        case D3DFMT_A4R4G4B4:
-            flags |= 0x8;
-            *reinterpret_cast<uint32_t*>(hdr + 20) = w * 2;
-            *reinterpret_cast<uint32_t*>(hdr + 80) = 0x41;
-            *reinterpret_cast<uint32_t*>(hdr + 88) = 16;
-            *reinterpret_cast<uint32_t*>(hdr + 92) = 0x0F00;
-            *reinterpret_cast<uint32_t*>(hdr + 96) = 0x00F0;
-            *reinterpret_cast<uint32_t*>(hdr + 100) = 0x000F;
-            *reinterpret_cast<uint32_t*>(hdr + 104) = 0xF000;
-            break;
-        case D3DFMT_L8:
-            flags |= 0x8;
-            *reinterpret_cast<uint32_t*>(hdr + 20) = w;
-            *reinterpret_cast<uint32_t*>(hdr + 80) = 0x20000;    // DDPF_LUMINANCE
-            *reinterpret_cast<uint32_t*>(hdr + 88) = 8;
-            *reinterpret_cast<uint32_t*>(hdr + 92) = 0xFF;
-            break;
-        case D3DFMT_A8:
-            flags |= 0x8;
-            *reinterpret_cast<uint32_t*>(hdr + 20) = w;
-            *reinterpret_cast<uint32_t*>(hdr + 80) = 0x2;        // DDPF_ALPHA
-            *reinterpret_cast<uint32_t*>(hdr + 88) = 8;
-            *reinterpret_cast<uint32_t*>(hdr + 104) = 0xFF;
-            break;
-        default:
-            return; // unsupported format
+        *reinterpret_cast<uint32_t*>(hdr +  8) = 0x00081007; // CAPS|HEIGHT|WIDTH|PF|LINEARSIZE
+        *reinterpret_cast<uint32_t*>(hdr + 20) = rowPitch * rowCount;
+        *reinterpret_cast<uint32_t*>(hdr + 80) = 0x4; // DDPF_FOURCC
+        *reinterpret_cast<uint32_t*>(hdr + 84) = static_cast<uint32_t>(fmt);
     }
+    else
+    {
+        *reinterpret_cast<uint32_t*>(hdr +  8) = 0x0000100F; // CAPS|HEIGHT|WIDTH|PF|PITCH
+        *reinterpret_cast<uint32_t*>(hdr + 20) = rowPitch;
 
-    *reinterpret_cast<uint32_t*>(hdr + 8) = flags;
+        uint32_t pfFlags = 0, bpp = 0, rM = 0, gM = 0, bM = 0, aM = 0;
+        switch (fmt)
+        {
+        case D3DFMT_A8R8G8B8:
+            pfFlags=0x41; bpp=32; rM=0x00FF0000; gM=0x0000FF00; bM=0x000000FF; aM=0xFF000000; break;
+        case D3DFMT_X8R8G8B8:
+            pfFlags=0x40; bpp=32; rM=0x00FF0000; gM=0x0000FF00; bM=0x000000FF; break;
+        case D3DFMT_A8B8G8R8:
+            pfFlags=0x41; bpp=32; rM=0x000000FF; gM=0x0000FF00; bM=0x00FF0000; aM=0xFF000000; break;
+        case D3DFMT_X8B8G8R8:
+            pfFlags=0x40; bpp=32; rM=0x000000FF; gM=0x0000FF00; bM=0x00FF0000; break;
+        case D3DFMT_R5G6B5:
+            pfFlags=0x40; bpp=16; rM=0xF800; gM=0x07E0; bM=0x001F; break;
+        case D3DFMT_A1R5G5B5:
+            pfFlags=0x41; bpp=16; rM=0x7C00; gM=0x03E0; bM=0x001F; aM=0x8000; break;
+        case D3DFMT_A4R4G4B4:
+            pfFlags=0x41; bpp=16; rM=0x0F00; gM=0x00F0; bM=0x000F; aM=0xF000; break;
+        case D3DFMT_L8:
+            pfFlags=0x20000; bpp=8; rM=0xFF; break;
+        case D3DFMT_A8:
+            pfFlags=0x2; bpp=8; aM=0xFF; break;
+        default:
+            // Unknown format — write raw pixel data with no valid pixel format fields.
+            // File will still open in tools that do raw/hex inspection.
+            pfFlags=0; bpp=0; break;
+        }
+        *reinterpret_cast<uint32_t*>(hdr + 80) = pfFlags;
+        *reinterpret_cast<uint32_t*>(hdr + 88) = bpp;
+        *reinterpret_cast<uint32_t*>(hdr + 92) = rM;
+        *reinterpret_cast<uint32_t*>(hdr + 96) = gM;
+        *reinterpret_cast<uint32_t*>(hdr +100) = bM;
+        *reinterpret_cast<uint32_t*>(hdr +104) = aM;
+    }
 
     std::ofstream f(path, std::ios::binary);
     if (!f.is_open()) return;

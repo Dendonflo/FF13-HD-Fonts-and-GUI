@@ -1,16 +1,19 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <memory>
+#include <atomic>
 #include "IDirect3DDevice9.h"
 #include "HDTextureReplacer.h"
 #include "DoFFixer.h"
 #include "PSLogger.h"
+#include "Overlay.h"
 
 #include "spdlog/spdlog.h"
 #include "spdlog/sinks/basic_file_sink.h"
 
 #include "MinHook.h"
 #include "CostumeTracker.h"
+#include "CrashDiag.h"
 
 // -------------------------------------------------------------------
 // Diagnostic switches (controlled from version.vcxproj PreprocessorDefinitions)
@@ -25,6 +28,11 @@
 static HINSTANCE g_hDLL       = nullptr;
 static HDTextureReplacer* g_HDTextures = nullptr;
 static std::unique_ptr<HDTextureReplacer> g_HDTexturesOwner;
+static StartupOverlay g_startupOverlay;
+
+// Set to true to pass through all original textures without HD replacement.
+// Toggled at runtime by the hotkey thread (HDTEX_HOT_RELOAD builds only).
+static std::atomic<bool> g_hdTexSuppressed { false };
 
 // Serialises all HDTextureReplacer calls (OnSetTexture, InvalidateTexture,
 // ReleaseTextures). FF13 creates its device with D3DCREATE_MULTITHREADED so
@@ -78,6 +86,16 @@ static void OnCostumeChanged(const char* charPath,
     LeaveCriticalSection(&g_hdTexCS);
 }
 #endif // COSTUME_TRACKING
+
+#ifndef HDTEX_TOGGLE_KEY
+#  define HDTEX_TOGGLE_KEY VK_PRIOR   // Page Up
+#endif
+#ifndef HDTEX_TOGGLE_MOD
+#  define HDTEX_TOGGLE_MOD VK_SHIFT   // 0 = no modifier
+#endif
+
+static std::atomic<bool> g_hotkeyStop   { false };
+static HANDLE            g_hotkeyThread = nullptr;
 
 #ifdef HDTEX_HOT_RELOAD
 static HANDLE       g_hotReloadStop   = nullptr;
@@ -152,7 +170,9 @@ static DWORD WINAPI HotReloadThreadProc(LPVOID)
         if (reload[0])
         {
             spdlog::info("HDTextures: change in hd_textures\\ — reloading textures");
+            DIAG_SCOPE("HotReload: wait g_hdTexCS");
             EnterCriticalSection(&g_hdTexCS);
+            DIAG_PHASE("HotReload: HotReload");
             if (g_HDTextures) g_HDTextures->HotReload();
             LeaveCriticalSection(&g_hdTexCS);
         }
@@ -170,7 +190,43 @@ static DWORD WINAPI HotReloadThreadProc(LPVOID)
     }
     return 0;
 }
-#endif
+
+
+#endif // HDTEX_HOT_RELOAD
+
+// Poll HDTEX_TOGGLE_KEY (default: F10) every 100 ms.
+// Toggle OFF: Suppress() drops all GPU-side HD textures immediately but keeps
+//             per-pointer identification (knownHashes_).
+// Toggle ON:  just clear the suppression flag — SetTexture re-identifies each
+//             texture by stored hash and re-uploads from disk. Deliberately
+//             NOT a re-hash: with the stutter softener active, originals are
+//             unreadable (staged uploads), and a re-hash would permanently
+//             lose any texture the game doesn't rewrite.
+static DWORD WINAPI HotkeyThreadProc(LPVOID)
+{
+    bool prevDown = false;
+    while (!g_hotkeyStop.load())
+    {
+        Sleep(100);
+        bool down = (GetAsyncKeyState(HDTEX_TOGGLE_KEY) & 0x8000) != 0 &&
+                    (!HDTEX_TOGGLE_MOD || (GetAsyncKeyState(HDTEX_TOGGLE_MOD) & 0x8000) != 0);
+        if (down && !prevDown)
+        {
+            bool nowSuppressed = !g_hdTexSuppressed.load();
+            g_hdTexSuppressed.store(nowSuppressed);
+            if (nowSuppressed)
+            {
+                DIAG_SCOPE("Hotkey: Suppress");
+                EnterCriticalSection(&g_hdTexCS);
+                if (g_HDTextures) g_HDTextures->Suppress();
+                LeaveCriticalSection(&g_hdTexCS);
+            }
+            spdlog::info("HDTextures: mod {} (Shift+PgUp)", nowSuppressed ? "OFF" : "ON");
+        }
+        prevDown = down;
+    }
+    return 0;
+}
 
 // -------------------------------------------------------------------
 // CreateDevice / CreateDeviceEx vtable hooks
@@ -392,6 +448,13 @@ static HRESULT STDMETHODCALLTYPE HookCreateDevice(
                              (void*)pParentEx);
                 InstallCreateDeviceExHook(pParentEx);
                 pParentEx->Release();
+            } else {
+                // A device created from a genuinely plain factory has a plain
+                // parent — nothing to install from. Not an error: the hook
+                // installs later from HookDirect3DCreate9Ex the moment any
+                // caller obtains a real Ex factory.
+                spdlog::info("HDTextures: GetDirect3D parent {:p} is not Ex-capable — "
+                             "CreateDeviceEx hook still deferred", (void*)pParent);
             }
             pParent->Release();
         }
@@ -527,6 +590,15 @@ static HRESULT WINAPI HookDirect3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3
     HRESULT hr = TrueDirect3DCreate9Ex(SDKVersion, ppD3D);
     if (FAILED(hr) || !ppD3D || !*ppD3D) return hr;
     EnsureCreateDeviceHooks(*ppD3D);
+    // Late install: when the FIRST factory seen was a plain IDirect3D9 (the
+    // stutter softener's ForceStdD3D9 makes the game fall back to plain
+    // Direct3DCreate9, and stage 2's GetDirect3D() then yields a plain parent
+    // too), the CreateDeviceEx hook has nowhere to install — and a later real
+    // Ex factory (Steam overlay, or the game in Ex mode) would create devices
+    // invisibly. This object IS a verified real IDirect3D9Ex (it is the direct
+    // return of the true Direct3DCreate9Ex), so its slot 20 is safe to hook.
+    if (!g_createDeviceExHooked)
+        InstallCreateDeviceExHook(*ppD3D);
     spdlog::info("HDTextures: Direct3DCreate9Ex -> real {:p}", (void*)*ppD3D);
     return S_OK;
 }
@@ -548,10 +620,15 @@ static void**       g_texVTable      = nullptr;
 
 static ULONG STDMETHODCALLTYPE HookedTexRelease(IDirect3DTexture9* self)
 {
+    DIAG_SCOPE("Release: real Release");
     const ULONG ref = g_origTexRelease(self);
     if (ref == 0 && g_HDTextures) {
+        DIAG_PHASE("Release: wait g_hdTexCS");
         EnterCriticalSection(&g_hdTexCS);
-        g_HDTextures->OnOriginalReleased(self);
+        DIAG_PHASE("Release: OnOriginalReleased");
+        DIAG_TRY
+            g_HDTextures->OnOriginalReleased(self);
+        DIAG_CATCH("OnOriginalReleased")
         LeaveCriticalSection(&g_hdTexCS);
     }
     return ref;
@@ -578,15 +655,93 @@ static void InstallTexReleaseHook(IDirect3DTexture9* tex)
 }
 
 // -------------------------------------------------------------------
-// IDirect3DDevice9Proxy — three intercepted methods
+// Overlay draw helper — called from Present/PresentEx, i.e. after the game's
+// own BeginScene/EndScene has already closed for the frame. We open our own
+// BeginScene/EndScene bracket here (required for any draw call) so the
+// banner lands on whatever the game left bound as the current render target
+// (the backbuffer, by the time Present is about to be called), regardless of
+// how many scene passes the game itself used that frame.
 // -------------------------------------------------------------------
+static void DrawOverlay(IDirect3DDevice9Ex* pReal)
+{
+    static bool loggedEntry = false;
+    if (!loggedEntry) {
+        loggedEntry = true;
+        spdlog::info("HDTextures: DrawOverlay first invoked (proxy Present/PresentEx is firing)");
+    }
+    if (!g_startupOverlay.IsActive()) return;
+    HRESULT hr = pReal->BeginScene();
+    if (SUCCEEDED(hr)) {
+        g_startupOverlay.Draw(pReal);
+        pReal->EndScene();
+    } else {
+        static bool loggedFail = false;
+        if (!loggedFail) {
+            loggedFail = true;
+            spdlog::warn("HDTextures: overlay BeginScene failed hr=0x{:08x}", (unsigned)hr);
+        }
+    }
+}
+
+// -------------------------------------------------------------------
+// IDirect3DDevice9Proxy — intercepted methods
+// -------------------------------------------------------------------
+HRESULT STDMETHODCALLTYPE IDirect3DDevice9Proxy::Present(
+    const RECT* pSourceRect, const RECT* pDestRect,
+    HWND hDestWindowOverride, const RGNDATA* pDirtyRegion)
+{
+    DEV_TRACE("Present");
+    DIAG_ON_PRESENT();
+    DIAG_SCOPE("Present: real Present");
+    DrawOverlay(m_pReal);
+    return m_pReal->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
+}
+
+HRESULT STDMETHODCALLTYPE IDirect3DDevice9Proxy::PresentEx(
+    const RECT* pSourceRect, const RECT* pDestRect, HWND hDestWindowOverride,
+    const RGNDATA* pDirtyRegion, DWORD dwFlags)
+{
+    DEV_TRACE("PresentEx");
+    DIAG_ON_PRESENT();
+    DIAG_SCOPE("PresentEx: real PresentEx");
+    DrawOverlay(m_pReal);
+    return m_pReal->PresentEx(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
+}
+
+HRESULT STDMETHODCALLTYPE IDirect3DDevice9Proxy::GetSwapChain(
+    UINT iSwapChain, IDirect3DSwapChain9** pSwapChain)
+{
+    DEV_TRACE("GetSwapChain");
+    HRESULT hr = m_pReal->GetSwapChain(iSwapChain, pSwapChain);
+    if (SUCCEEDED(hr) && pSwapChain && *pSwapChain) {
+        *pSwapChain = new IDirect3DSwapChain9Proxy(*pSwapChain, this);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE IDirect3DSwapChain9Proxy::Present(
+    const RECT* pSourceRect, const RECT* pDestRect, HWND hDestWindowOverride,
+    const RGNDATA* pDirtyRegion, DWORD dwFlags)
+{
+    DIAG_ON_PRESENT();
+    DIAG_SCOPE("SwapChain::Present: real Present");
+    DrawOverlay(m_pDeviceProxy->GetRealDevice());
+    return m_pReal->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
+}
+
 HRESULT STDMETHODCALLTYPE IDirect3DDevice9Proxy::Reset(D3DPRESENT_PARAMETERS* pPP)
 {
     DEV_TRACE("Reset");
+    DIAG_SCOPE("Reset: wait g_hdTexCS");
+    spdlog::info("HDTextures: device Reset");
     m_currentTextures.clear();
     EnterCriticalSection(&g_hdTexCS);
-    if (g_HDTextures) g_HDTextures->ReleaseTextures();
+    DIAG_PHASE("Reset: ReleaseTextures");
+    DIAG_TRY
+        if (g_HDTextures) g_HDTextures->ReleaseTextures();
+    DIAG_CATCH("ReleaseTextures")
     LeaveCriticalSection(&g_hdTexCS);
+    DIAG_PHASE("Reset: real Reset");
     return m_pReal->Reset(pPP);
 }
 
@@ -594,13 +749,18 @@ HRESULT STDMETHODCALLTYPE IDirect3DDevice9Proxy::CreateTexture(
     UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format,
     D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle)
 {
+    DIAG_SCOPE("CreateTexture: real CreateTexture");
     HRESULT hr = m_pReal->CreateTexture(Width, Height, Levels, Usage, Format,
                                         Pool, ppTexture, pSharedHandle);
 #ifndef HDTEX_DIAG_NO_HD_TEXTURES
     if (SUCCEEDED(hr) && ppTexture && *ppTexture && g_HDTextures) {
         InstallTexReleaseHook(*ppTexture);
+        DIAG_PHASE("CreateTexture: wait g_hdTexCS");
         EnterCriticalSection(&g_hdTexCS);
-        g_HDTextures->InvalidateTexture(*ppTexture);
+        DIAG_PHASE("CreateTexture: InvalidateTexture");
+        DIAG_TRY
+            g_HDTextures->InvalidateTexture(*ppTexture);
+        DIAG_CATCH("InvalidateTexture")
         LeaveCriticalSection(&g_hdTexCS);
     }
 #endif
@@ -615,16 +775,60 @@ HRESULT STDMETHODCALLTYPE IDirect3DDevice9Proxy::SetTexture(
     m_currentTextures[Stage] = pTexture;
 
     IDirect3DBaseTexture9* pFinal = pTexture;
+    DIAG_SCOPE("SetTexture: enter");
 #ifndef HDTEX_DIAG_NO_HD_TEXTURES
-    if (pTexture && g_HDTextures) {
+    if (pTexture && g_HDTextures && !g_hdTexSuppressed.load()) {
+        DIAG_PHASE("SetTexture: wait g_hdTexCS");
         EnterCriticalSection(&g_hdTexCS);
-        IDirect3DBaseTexture9* pHD =
-            g_HDTextures->OnSetTexture(m_pReal, pTexture, m_currentTextures);
+        DIAG_PHASE("SetTexture: OnSetTexture");
+        IDirect3DBaseTexture9* pHD = nullptr;
+        DIAG_TRY
+            pHD = g_HDTextures->OnSetTexture(m_pReal, pTexture, m_currentTextures);
+        DIAG_CATCH("OnSetTexture")
         LeaveCriticalSection(&g_hdTexCS);
         if (pHD) pFinal = pHD;
     }
 #endif
+    DIAG_PHASE("SetTexture: real SetTexture");
     return m_pReal->SetTexture(Stage, pFinal);
+}
+
+// -------------------------------------------------------------------
+// Interop exports — consumed by the LR stutter softener (dinput8.dll).
+//
+// That mod redirects the game's texture LockRect writes into SYSTEMMEM
+// staging and uploads GPU-side, so the original texture's lockable memory
+// never contains the image and our hash-by-LockRect reads garbage. Instead
+// of us locking anything, it pushes the freshly written CPU-side pixels
+// here at upload time. Discovery is by GetProcAddress on these names — no
+// configuration, no import; either mod runs fine without the other.
+//
+// ABI (C, __cdecl, 32-bit): bump HDTEX_INTEROP_ABI if signatures change so
+// the pusher can refuse a mismatched consumer.
+// -------------------------------------------------------------------
+static constexpr DWORD HDTEX_INTEROP_ABI = 1;
+
+extern "C" DWORD __cdecl HDTex_InteropVersion(void)
+{
+    return HDTEX_INTEROP_ABI;
+}
+
+extern "C" void __cdecl HDTex_NotifyTextureData(void* texture, unsigned level,
+                                                const void* bits, unsigned pitch,
+                                                unsigned width, unsigned height,
+                                                unsigned d3dFormat)
+{
+    // Only level 0 participates in hashing; other mips are ignored cheaply.
+    if (!texture || !bits || level != 0) return;
+    if (!g_HDTextures) return;
+
+    DIAG_SCOPE("NotifyTextureData");
+    EnterCriticalSection(&g_hdTexCS);
+    if (g_HDTextures)
+        g_HDTextures->NotifyTextureData(static_cast<IDirect3DTexture9*>(texture),
+                                        bits, pitch, width, height,
+                                        static_cast<D3DFORMAT>(d3dFormat));
+    LeaveCriticalSection(&g_hdTexCS);
 }
 
 // -------------------------------------------------------------------
@@ -655,10 +859,19 @@ BOOL WINAPI DllMain(HINSTANCE hInstDLL, DWORD fdwReason, LPVOID)
             auto logger = spdlog::basic_logger_mt("HDTextures", logPath, true);
             spdlog::set_default_logger(logger);
             spdlog::set_pattern("[%Y-%m-%d %T.%e] [%l] %v");
+#ifdef HDTEX_DIAG_CRASH
+            spdlog::set_level(spdlog::level::debug);
+#else
             spdlog::set_level(spdlog::level::info);
+#endif
             spdlog::flush_on(spdlog::level::trace);
             spdlog::info("HDTextures mod loaded");
         } catch (...) {}
+
+#ifdef HDTEX_DIAG_CRASH
+        spdlog::info("HDTextures: DIAGNOSTIC BUILD (debug logging, hang watchdog, crash dumps)");
+        CrashDiag::Start(dllDir, &g_hdTexCS);
+#endif
 
         LoadShaderHashTable(dllDir + L"\\hd_textures_shaders");
 
@@ -696,6 +909,11 @@ BOOL WINAPI DllMain(HINSTANCE hInstDLL, DWORD fdwReason, LPVOID)
 #else
         spdlog::info("HDTextures: HDTextureReplacer NOT constructed (diagnostic build)");
 #endif
+
+        g_hotkeyThread = CreateThread(nullptr, 0, HotkeyThreadProc, nullptr, 0, nullptr);
+        spdlog::info("HDTextures: Shift+PgUp toggles mod on/off for before-after screenshots");
+
+        g_startupOverlay.Show(L"HD Textures enabled  |  Press Shift+PgUp to toggle the mod on and off");
 
 #ifndef HDTEX_DISABLE_D3D_HOOKS
         MH_Initialize();
@@ -738,11 +956,16 @@ BOOL WINAPI DllMain(HINSTANCE hInstDLL, DWORD fdwReason, LPVOID)
     }
     else if (fdwReason == DLL_PROCESS_DETACH)
     {
+#ifdef HDTEX_DIAG_CRASH
+        CrashDiag::Stop();
+#endif
 #ifdef HDTEX_HOT_RELOAD
         if (g_hotReloadStop)   { SetEvent(g_hotReloadStop); }
         if (g_hotReloadThread) { WaitForSingleObject(g_hotReloadThread, 2000); CloseHandle(g_hotReloadThread); g_hotReloadThread = nullptr; }
         if (g_hotReloadStop)   { CloseHandle(g_hotReloadStop); g_hotReloadStop = nullptr; }
 #endif
+        g_hotkeyStop.store(true);
+        if (g_hotkeyThread) { WaitForSingleObject(g_hotkeyThread, 500); CloseHandle(g_hotkeyThread); g_hotkeyThread = nullptr; }
 #ifndef HDTEX_DISABLE_D3D_HOOKS
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
